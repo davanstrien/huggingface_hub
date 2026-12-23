@@ -536,6 +536,23 @@ class _HfFileSystemBaseRWTests(_HfFileSystemBaseTests):
             )
         assert not self.hffs.exists(self.hf_path + "/data/batch/new.txt", refresh=True)
 
+    def test_put_file_and_batch(self, tmp_path):
+        src = tmp_path / "src"
+        (src / "sub").mkdir(parents=True)
+        (src / "a.txt").write_bytes(b"alpha")
+        (src / "sub" / "b.txt").write_bytes(b"beta")
+
+        dst_single = self.hf_path + "/data/put_single.txt"
+        self.hffs.put_file(src / "a.txt", dst_single)
+        assert self.hffs.cat(dst_single) == b"alpha"
+        with pytest.raises(FileExistsError):
+            self.hffs.put_file(src / "a.txt", dst_single, mode="create")
+
+        dst_dir = self.hf_path + "/data/put_dir"
+        self.hffs.put(str(src) + "/", dst_dir, recursive=True)
+        assert self.hffs.cat(dst_dir + "/a.txt") == b"alpha"
+        assert self.hffs.cat(dst_dir + "/sub/b.txt") == b"beta"
+
 
 class _HfFileSystemRepositoryChecks:
     __test__ = False
@@ -1237,6 +1254,74 @@ def test_pipe_in_transaction():
                 raise RuntimeError("boom")
         batch_mock.assert_not_called()
         assert uploaded == {}
+
+
+def test_put_file_and_put_recursive_batch_no_tempfiles(tmp_path):
+    (tmp_path / "sub").mkdir()
+    f1 = tmp_path / "a.txt"
+    f2 = tmp_path / "sub" / "b.txt"
+    f1.write_bytes(b"alpha")
+    f2.write_bytes(b"beta")
+
+    fs = HfFileSystem(skip_instance_cache=True)
+    with (
+        mock_repo_info(fs),
+        mock_bucket_info(fs),
+        patch.object(fs, "info", side_effect=FileNotFoundError),
+        patch.object(tempfile, "NamedTemporaryFile", side_effect=AssertionError("unexpected tempfile")),
+        patch.object(fs._api, "batch_bucket_files") as batch_mock,
+        patch.object(fs._api, "create_commit") as commit_mock,
+    ):
+        fs.put_file(f1, "hf://buckets/username/my_bucket/single.txt")
+        fs.put(str(tmp_path) + "/", "hf://buckets/username/my_bucket/dir", recursive=True)
+        # 1-file dir + maxdepth=1 must preserve filename under dest dir (not collapse to dest file)
+        fs.put(str(tmp_path), "hf://datasets/username/my_dataset/bounded", recursive=True, maxdepth=1)
+
+    assert batch_mock.call_count == 2
+    assert batch_mock.call_args_list[0].kwargs == {"add": [(str(f1), "single.txt")]}
+    assert sorted(batch_mock.call_args_list[1].kwargs["add"]) == sorted(
+        [(str(f1), "dir/a.txt"), (str(f2), "dir/sub/b.txt")]
+    )
+
+    commit_mock.assert_called_once()
+    ops = commit_mock.call_args.kwargs["operations"]
+    assert [(op.path_in_repo, op.path_or_fileobj) for op in ops] == [("bounded/a.txt", str(f1))]
+
+
+def test_put_validation_callbacks_kwargs_and_transaction(tmp_path):
+    f1 = tmp_path / "a.txt"
+    f1.write_bytes(b"hello")
+    fs = HfFileSystem(skip_instance_cache=True)
+
+    with pytest.raises(ValueError, match="Mismatched path lengths"):
+        fs.put([str(f1), str(f1)], ["hf://buckets/username/my_bucket/a.txt"])
+
+    # Custom callback or unhandled kwargs (e.g. compression) delegate to AbstractFileSystem
+    with (
+        patch.object(fsspec.AbstractFileSystem, "put_file") as super_put_file,
+        patch.object(fsspec.AbstractFileSystem, "put") as super_put,
+        patch.object(fs._api, "batch_bucket_files") as batch_mock,
+    ):
+        fs.put_file(str(f1), "hf://buckets/username/my_bucket/a.txt", callback=fsspec.callbacks.Callback())
+        fs.put_file(str(f1), "hf://buckets/username/my_bucket/a.gz", compression="gzip")
+        fs.put(str(f1), "hf://buckets/username/my_bucket/a.gz", compression="gzip")
+    assert super_put_file.call_count == 2
+    super_put.assert_called_once()
+    batch_mock.assert_not_called()
+
+    # Inside a bucket transaction, put_file defers via open("wb")
+    uploaded = {}
+
+    def _batch(bucket_id, add=None, **kw):
+        for src, dst in add or []:
+            with open(src, "rb") as f:
+                uploaded[dst] = f.read()
+
+    with mock_bucket_info(fs), patch.object(fs._api, "batch_bucket_files", side_effect=_batch) as batch_mock:
+        with fs.transaction:
+            fs.put_file(str(f1), "hf://buckets/username/my_bucket/tx.txt")
+            assert batch_mock.call_count == 0
+    assert uploaded == {"tx.txt": b"hello"}
 
 
 @pytest.mark.parametrize(

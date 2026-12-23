@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from glob import has_magic
 from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn, Union
 from urllib.parse import quote, unquote
@@ -18,7 +19,8 @@ import fsspec
 import httpx2
 from fsspec.callbacks import _DEFAULT_CALLBACK, NoOpCallback, TqdmCallback
 from fsspec.config import apply_config
-from fsspec.utils import isfilelike
+from fsspec.implementations.local import LocalFileSystem, make_path_posix, trailing_sep
+from fsspec.utils import isfilelike, other_paths
 
 from . import constants
 from ._bucket_live_follow import BUCKET_FOLLOWERS, BUCKET_FOLLOWERS_LOCK, BucketFileChange, BucketFollower
@@ -949,6 +951,146 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
             raise ValueError(f"Unsupported mode: {mode!r}. Expected 'overwrite' or 'create'.")
         items = [(k, _as_bytes(v)) for k, v in path.items()]
         self._upload_items(items, mode=mode, revision=revision, **kwargs)
+
+    def _qualify_remote_path(self, path: str, revision: str | None) -> str:
+        if revision is None:
+            return path
+        has_trailing = trailing_sep(path)
+        resolved = self.resolve_path(path, revision=revision).unresolve()
+        return resolved + "/" if has_trailing else resolved
+
+    def _remote_isdir(self, path: str, revision: str | None = None) -> bool:
+        try:
+            return self.info(path, revision=revision)["type"] == "directory"
+        except OSError:
+            return False
+
+    def _map_transfer_paths(
+        self,
+        src: Any,
+        dst: Any,
+        *,
+        src_fs: Any,
+        dst_is_dir_fn: Any,
+        recursive: bool = False,
+        maxdepth: int | None = None,
+        src_local: bool = False,
+        dst_local: bool = False,
+        revision: str | None = None,
+    ) -> list[tuple[str, str]]:
+        if isinstance(src, list) and isinstance(dst, list):
+            if len(src) != len(dst):
+                raise ValueError(f"Mismatched path lengths: {len(src)} sources vs {len(dst)} destinations.")
+            srcs = [os.fspath(p) for p in src] if src_local else list(src)
+            dsts = [os.fspath(p) for p in dst] if dst_local else list(dst)
+            return list(zip(srcs, dsts))
+
+        source_is_str = isinstance(src, (str, os.PathLike)) if src_local else isinstance(src, str)
+        if src_local:
+            src_arg: Any = (
+                make_path_posix(os.fspath(src)) if source_is_str else [make_path_posix(os.fspath(p)) for p in src]
+            )
+        else:
+            src_arg = (
+                self._qualify_remote_path(src, revision)
+                if source_is_str
+                else [self._qualify_remote_path(p, revision) for p in src]
+            )
+
+        srcs = src_fs.expand_path(src_arg, recursive=recursive, maxdepth=maxdepth)
+        if source_is_str and not recursive:
+            srcs = [p for p in srcs if not (trailing_sep(p) or src_fs.isdir(p))]
+            if not srcs:
+                return []
+
+        if dst_local:
+            dst_arg: Any = (
+                make_path_posix(os.fspath(dst))
+                if isinstance(dst, (str, os.PathLike))
+                else [make_path_posix(os.fspath(p)) for p in dst]
+            )
+        else:
+            dst_arg = self._strip_protocol(dst) if isinstance(dst, str) else [self._strip_protocol(p) for p in dst]
+
+        source_is_file = len(srcs) == 1
+        dest_is_dir = isinstance(dst_arg, str) and (trailing_sep(dst_arg) or dst_is_dir_fn(dst_arg))
+        exists = isinstance(src_arg, str) and (
+            (has_magic(src_arg) and source_is_file)
+            or (not has_magic(src_arg) and dest_is_dir and not trailing_sep(src_arg))
+        )
+        dsts = other_paths(srcs, dst_arg, exists=exists, flatten=not source_is_str)
+        return list(zip(srcs, dsts))
+
+    def put_file(
+        self,
+        lpath: str | os.PathLike[str],
+        rpath: str,
+        callback=_DEFAULT_CALLBACK,
+        mode: str = "overwrite",
+        revision: str | None = None,
+        **kwargs,
+    ) -> None:
+        """
+        Upload a single local file to the Hub without copying through a temporary file.
+
+        For more details, refer to [fsspec documentation](https://filesystem-spec.readthedocs.io/en/latest/api.html#fsspec.spec.AbstractFileSystem.put_file).
+        """
+        if self._intrans or not isinstance(callback, (NoOpCallback, TqdmCallback)) or (set(kwargs) - _COMMIT_KWARGS):
+            return super().put_file(lpath, rpath, callback=callback, mode=mode, revision=revision, **kwargs)
+        local_path = os.fspath(lpath)
+        if os.path.isdir(local_path):
+            return
+        if not os.path.exists(local_path):
+            raise FileNotFoundError(local_path)
+        size = os.path.getsize(local_path)
+        callback.set_size(size)
+        self._upload_items([(rpath, local_path)], mode=mode, revision=revision, **kwargs)
+        callback.relative_update(size)
+
+    def put(
+        self,
+        lpath,
+        rpath,
+        recursive: bool = False,
+        callback=_DEFAULT_CALLBACK,
+        maxdepth: int | None = None,
+        mode: str = "overwrite",
+        revision: str | None = None,
+        **kwargs,
+    ) -> None:
+        """
+        Upload local file(s) or directories to the Hub in a single batch/commit per target.
+
+        For more details, refer to [fsspec documentation](https://filesystem-spec.readthedocs.io/en/latest/api.html#fsspec.spec.AbstractFileSystem.put).
+        """
+        if self._intrans or not isinstance(callback, (NoOpCallback, TqdmCallback)) or (set(kwargs) - _COMMIT_KWARGS):
+            return super().put(
+                lpath,
+                rpath,
+                recursive=recursive,
+                callback=callback,
+                maxdepth=maxdepth,
+                mode=mode,
+                revision=revision,
+                **kwargs,
+            )
+
+        pairs = self._map_transfer_paths(
+            lpath,
+            rpath,
+            src_fs=LocalFileSystem(),
+            dst_is_dir_fn=lambda p: self._remote_isdir(p, revision=revision),
+            recursive=recursive,
+            maxdepth=maxdepth,
+            src_local=True,
+        )
+        file_pairs = [(rp, lp) for lp, rp in pairs if not os.path.isdir(lp)]
+        for _, lp in file_pairs:
+            if not os.path.exists(lp):
+                raise FileNotFoundError(lp)
+        callback.set_size(len(file_pairs))
+        self._upload_items(file_pairs, mode=mode, revision=revision, **kwargs)
+        callback.relative_update(len(file_pairs))
 
     def ls(
         self, path: str, detail: bool = True, refresh: bool = False, revision: str | None = None, **kwargs
