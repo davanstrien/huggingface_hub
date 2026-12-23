@@ -50,6 +50,12 @@ from .utils._xet import XetTokenType, xet_connection_info_refresh_url
 from .utils.insecure_hashlib import md5
 
 
+try:
+    from fsspec.utils import check_contained
+except ImportError:  # fsspec < 2026.9.0
+    check_contained = None
+
+
 @dataclass
 class HfFileSystemResolvedPath:
     """Top level Data structure containing information about a resolved Hugging Face file system path."""
@@ -1780,6 +1786,92 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
             endpoint=self.endpoint,
         )
         return XetFileData(file_hash=xet_hash, refresh_route=refresh_route)
+
+    def get(
+        self,
+        rpath,
+        lpath,
+        recursive: bool = False,
+        callback=_DEFAULT_CALLBACK,
+        maxdepth: int | None = None,
+        revision: str | None = None,
+        **kwargs,
+    ) -> None:
+        """
+        Download remote file(s) or directories to local disk.
+
+        Bucket downloads are batched into a single `HfApi.download_bucket_files()` call per bucket when `hf_xet` is
+        available.
+
+        For more details, refer to [fsspec documentation](https://filesystem-spec.readthedocs.io/en/latest/api.html#fsspec.spec.AbstractFileSystem.get).
+        """
+        has_filelike_dst = isfilelike(lpath) or (isinstance(lpath, list) and any(isfilelike(p) for p in lpath))
+        if has_filelike_dst or not isinstance(callback, (NoOpCallback, TqdmCallback)) or kwargs:
+            return super().get(
+                rpath,
+                lpath,
+                recursive=recursive,
+                callback=callback,
+                maxdepth=maxdepth,
+                revision=revision,
+                **kwargs,
+            )
+
+        local_fs = LocalFileSystem()
+        pairs = self._map_transfer_paths(
+            rpath,
+            lpath,
+            src_fs=self,
+            dst_is_dir_fn=local_fs.isdir,
+            recursive=recursive,
+            maxdepth=maxdepth,
+            dst_local=True,
+            revision=revision,
+        )
+        if not pairs:
+            return
+
+        if isinstance(lpath, (str, os.PathLike)) and check_contained is not None:
+            check_contained(make_path_posix(os.fspath(lpath)), [dst for _, dst in pairs])
+
+        file_entries: list[tuple[str, HfFileSystemResolvedRepositoryPath | HfFileSystemResolvedBucketPath, str]] = []
+        for src, dst in pairs:
+            rp = self.resolve_path(src, revision=revision)
+            _validate_relative_filename(rp.path)
+            if self.isdir(rp.unresolve()):
+                if maxdepth is None:
+                    os.makedirs(dst, exist_ok=True)
+                continue
+            file_entries.append((src, rp, dst))
+
+        if not file_entries:
+            return
+
+        # Duplicate local destinations (or Xet disabled) fall back to sequential get_file() to preserve order
+        norm_dsts = [os.path.abspath(dst) for _, _, dst in file_entries]
+        use_bucket_batch = is_xet_available() and len(set(norm_dsts)) == len(norm_dsts)
+
+        bucket_batches: dict[str, list[tuple[str, str]]] = {}
+        other_pairs: list[tuple[str, str]] = []
+        for src, rp, dst in file_entries:
+            if use_bucket_batch and isinstance(rp, HfFileSystemResolvedBucketPath):
+                os.makedirs(os.path.dirname(dst) or os.curdir, exist_ok=True)
+                bucket_batches.setdefault(rp.bucket_id, []).append((rp.path, dst))
+            else:
+                other_pairs.append((src, dst))
+
+        callback.set_size(len(file_entries))
+        for bucket_id, files in bucket_batches.items():
+            try:
+                self._api.download_bucket_files(bucket_id, files=files, raise_on_missing_files=True)
+            except EntryNotFoundError as e:
+                raise FileNotFoundError(str(e)) from e
+            callback.relative_update(len(files))
+
+        for src, dst in other_pairs:
+            with callback.branched(src, dst) as child:
+                self.get_file(src, dst, callback=child, revision=revision)
+            callback.relative_update(1)
 
     def get_file(self, rpath, lpath=None, callback=_DEFAULT_CALLBACK, outfile=None, **kwargs) -> None:
         """

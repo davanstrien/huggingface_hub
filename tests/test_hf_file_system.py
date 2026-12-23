@@ -553,6 +553,11 @@ class _HfFileSystemBaseRWTests(_HfFileSystemBaseTests):
         assert self.hffs.cat(dst_dir + "/a.txt") == b"alpha"
         assert self.hffs.cat(dst_dir + "/sub/b.txt") == b"beta"
 
+        out_dir = tmp_path / "downloaded"
+        self.hffs.get(dst_dir + "/", str(out_dir), recursive=True)
+        assert (out_dir / "a.txt").read_bytes() == b"alpha"
+        assert (out_dir / "sub" / "b.txt").read_bytes() == b"beta"
+
 
 class _HfFileSystemRepositoryChecks:
     __test__ = False
@@ -1322,6 +1327,66 @@ def test_put_validation_callbacks_kwargs_and_transaction(tmp_path):
             fs.put_file(str(f1), "hf://buckets/username/my_bucket/tx.txt")
             assert batch_mock.call_count == 0
     assert uploaded == {"tx.txt": b"hello"}
+
+
+def test_get_batches_bucket_downloads_and_handles_fallbacks(tmp_path):
+    fs = HfFileSystem(skip_instance_cache=True)
+    remote = ["hf://buckets/username/my_bucket/a.txt", "hf://buckets/username/my_bucket/sub/b.txt"]
+    local = [str(tmp_path / "a.txt"), str(tmp_path / "sub" / "b.txt")]
+
+    # Batches multi-file bucket download into one download_bucket_files() call
+    with (
+        mock_bucket_info(fs),
+        patch.object(hf_file_system, "is_xet_available", return_value=True),
+        patch.object(fs, "isdir", return_value=False),
+        patch.object(fs._api, "download_bucket_files") as dl_mock,
+        patch.object(fs, "get_file") as get_file_mock,
+    ):
+        fs.get(remote, local)
+    dl_mock.assert_called_once_with(
+        "username/my_bucket",
+        files=[("a.txt", local[0]), ("sub/b.txt", local[1])],
+        raise_on_missing_files=True,
+    )
+    get_file_mock.assert_not_called()
+
+    # Duplicate local destinations fall back to sequential get_file()
+    dup_local = [str(tmp_path / "same.txt"), str(tmp_path / "same.txt")]
+    with (
+        mock_bucket_info(fs),
+        patch.object(hf_file_system, "is_xet_available", return_value=True),
+        patch.object(fs, "isdir", return_value=False),
+        patch.object(fs._api, "download_bucket_files") as dl_mock,
+        patch.object(fs, "get_file") as get_file_mock,
+    ):
+        fs.get(remote, dup_local)
+    dl_mock.assert_not_called()
+    assert get_file_mock.call_count == 2
+
+    # Missing file translates EntryNotFoundError -> FileNotFoundError
+    with (
+        mock_bucket_info(fs),
+        patch.object(hf_file_system, "is_xet_available", return_value=True),
+        patch.object(fs, "isdir", return_value=False),
+        patch.object(fs._api, "download_bucket_files", side_effect=hf_file_system.EntryNotFoundError("missing")),
+    ):
+        with pytest.raises(FileNotFoundError):
+            fs.get(remote, local)
+
+    # Mismatched two-list lengths raise ValueError upfront
+    with pytest.raises(ValueError, match="Mismatched path lengths"):
+        fs.get(remote, [local[0]])
+
+    # Custom callback, extra kwargs, or file-like dest list fall back to AbstractFileSystem.get
+    with (
+        patch.object(fsspec.AbstractFileSystem, "get") as super_get,
+        patch.object(fs._api, "download_bucket_files") as dl_mock,
+    ):
+        fs.get(remote, local, callback=fsspec.callbacks.Callback())
+        fs.get(remote, local, custom_kwarg=1)
+        fs.get(remote, [io.BytesIO(), io.BytesIO()])
+    assert super_get.call_count == 3
+    dl_mock.assert_not_called()
 
 
 @pytest.mark.parametrize(
