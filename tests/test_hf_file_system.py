@@ -558,6 +558,21 @@ class _HfFileSystemBaseRWTests(_HfFileSystemBaseTests):
         assert (out_dir / "a.txt").read_bytes() == b"alpha"
         assert (out_dir / "sub" / "b.txt").read_bytes() == b"beta"
 
+        copied_dir = self.hf_path + "/data/copied_dir"
+        self.hffs.copy(dst_dir + "/", copied_dir, recursive=True)
+        assert self.hffs.cat(copied_dir + "/a.txt") == b"alpha"
+        assert self.hffs.cat(copied_dir + "/sub/b.txt") == b"beta"
+
+        moved_dir = self.hf_path + "/data/moved_dir"
+        self.hffs.mv(copied_dir, moved_dir, recursive=True)
+        assert not self.hffs.exists(copied_dir, refresh=True)
+        assert self.hffs.cat(moved_dir + "/a.txt") == b"alpha"
+        assert self.hffs.cat(moved_dir + "/sub/b.txt") == b"beta"
+
+        self.hffs.rm([moved_dir + "/a.txt", moved_dir + "/sub/b.txt"])
+        assert not self.hffs.exists(moved_dir + "/a.txt", refresh=True)
+        assert not self.hffs.exists(moved_dir + "/sub/b.txt", refresh=True)
+
 
 class _HfFileSystemRepositoryChecks:
     __test__ = False
@@ -1172,10 +1187,12 @@ def test_pipe_validation_kwargs_fallback_and_partial_error_invalidation():
 
 def test_pipe_create_mode_and_overwrite_skips_checks():
     fs = HfFileSystem(skip_instance_cache=True)
-    # Duplicate alias in create mode raises FileExistsError upfront
+    # Duplicate alias (including leading "./") in create mode raises FileExistsError upfront
     with (
         mock_bucket_info(fs),
+        mock_repo_info(fs),
         patch.object(fs._api, "batch_bucket_files") as batch_mock,
+        patch.object(fs._api, "create_commit") as commit_mock,
     ):
         with pytest.raises(FileExistsError, match="Duplicate destination"):
             fs.pipe(
@@ -1185,7 +1202,16 @@ def test_pipe_create_mode_and_overwrite_skips_checks():
                 },
                 mode="create",
             )
+        with pytest.raises(FileExistsError, match="Duplicate destination"):
+            fs.pipe(
+                {
+                    "hf://datasets/username/my_dataset/a.txt": b"1",
+                    "hf://datasets/username/my_dataset/./a.txt": b"2",
+                },
+                mode="create",
+            )
     batch_mock.assert_not_called()
+    commit_mock.assert_not_called()
 
     # Multi-target collision checked before any target uploads
     with (
@@ -1377,6 +1403,16 @@ def test_get_batches_bucket_downloads_and_handles_fallbacks(tmp_path):
     with pytest.raises(ValueError, match="Mismatched path lengths"):
         fs.get(remote, [local[0]])
 
+    # Paired list get with revision= passes revision-qualified path to get_file()
+    with (
+        mock_repo_info(fs),
+        patch.object(fs, "isdir", return_value=False),
+        patch.object(fs, "get_file") as get_file_mock,
+    ):
+        fs.get(["hf://datasets/username/my_dataset/a.txt"], [local[0]], revision="dev")
+    get_file_mock.assert_called_once()
+    assert get_file_mock.call_args.args[0] == "datasets/username/my_dataset@dev/a.txt"
+
     # Custom callback, extra kwargs, or file-like dest list fall back to AbstractFileSystem.get
     with (
         patch.object(fsspec.AbstractFileSystem, "get") as super_get,
@@ -1387,6 +1423,206 @@ def test_get_batches_bucket_downloads_and_handles_fallbacks(tmp_path):
         fs.get(remote, [io.BytesIO(), io.BytesIO()])
     assert super_get.call_count == 3
     dl_mock.assert_not_called()
+
+
+def test_copy_and_mv_batch_operations():
+    fs = HfFileSystem(skip_instance_cache=True)
+
+    # 1. Bucket -> Xet V2 repo batched copy: 1 single create_commit([CommitOperationCopy, ...])
+    with (
+        mock_bucket_info(fs),
+        mock_repo_info(fs),
+        patch.object(fs, "info", return_value={"type": "file", "xet_hash": "a" * 64}),
+        patch.object(fs._api, "create_commit") as commit_mock,
+    ):
+        fs.copy(
+            ["hf://buckets/username/my_bucket/p0.parquet", "hf://buckets/username/my_bucket/p1.parquet"],
+            ["hf://datasets/username/my_dataset/data/p0.parquet", "hf://datasets/username/my_dataset/data/p1.parquet"],
+        )
+    commit_mock.assert_called_once()
+    ops = commit_mock.call_args.kwargs["operations"]
+    assert [(op.src_repo_type, op.src_repo_id, op.src_path_in_repo, op.path_in_repo) for op in ops] == [
+        ("bucket", "username/my_bucket", "p0.parquet", "data/p0.parquet"),
+        ("bucket", "username/my_bucket", "p1.parquet", "data/p1.parquet"),
+    ]
+
+    # 2. Missing destination repo raises FileNotFoundError even under recursive=True / on_error="ignore"
+    with (
+        mock_bucket_info(fs),
+        mock_repo_info(fs),
+        patch.object(fs, "info", return_value={"type": "file", "xet_hash": "a" * 64}),
+    ):
+        with pytest.raises(FileNotFoundError):
+            fs.copy(
+                ["hf://buckets/username/my_bucket/a.txt"],
+                ["hf://datasets/username/missing_repo/a.txt"],
+                on_error="ignore",
+            )
+
+    # 3. Same-bucket mv: safe 2-step (batched copy, then literal delete ONLY after copy succeeds)
+    with (
+        mock_bucket_info(fs),
+        patch.object(
+            fs,
+            "info",
+            side_effect=lambda p, **kw: {"type": "file", "xet_hash": ("1" if p.endswith("a[1].txt") else "2") * 64},
+        ),
+        patch.object(fs, "expand_path", side_effect=AssertionError("must not re-glob literal mv paths")),
+        patch.object(fs._api, "batch_bucket_files") as batch_mock,
+    ):
+        fs.mv(
+            ["hf://buckets/username/my_bucket/old/a[1].txt", "hf://buckets/username/my_bucket/old/b.txt"],
+            ["hf://buckets/username/my_bucket/new/a[1].txt", "hf://buckets/username/my_bucket/new/b.txt"],
+        )
+    assert batch_mock.call_count == 2
+    assert batch_mock.call_args_list[0].kwargs == {
+        "add": None,
+        "copy": [
+            ("bucket", "username/my_bucket", "1" * 64, "new/a[1].txt"),
+            ("bucket", "username/my_bucket", "2" * 64, "new/b.txt"),
+        ],
+    }
+    assert batch_mock.call_args_list[1].kwargs == {"delete": ["old/a[1].txt", "old/b.txt"]}
+
+    # If copy fails in bucket mv, delete must NOT run
+    with (
+        mock_bucket_info(fs),
+        patch.object(fs, "info", return_value={"type": "file", "xet_hash": "1" * 64}),
+        patch.object(fs._api, "batch_bucket_files", side_effect=RuntimeError("copy failed")) as batch_mock,
+    ):
+        with pytest.raises(RuntimeError, match="copy failed"):
+            fs.mv(["hf://buckets/username/my_bucket/old.txt"], ["hf://buckets/username/my_bucket/new.txt"])
+    assert batch_mock.call_count == 1  # delete never attempted
+
+    # 4. Same-repo mv: 1 atomic create_commit (including swap [a, b] -> [b, a])
+    with (
+        mock_repo_info(fs),
+        patch.object(fs, "info", return_value={"type": "file"}),
+        patch.object(fs._api, "create_commit") as commit_mock,
+    ):
+        fs.mv(
+            ["hf://datasets/username/my_dataset/a.txt", "hf://datasets/username/my_dataset/b.txt"],
+            ["hf://datasets/username/my_dataset/b.txt", "hf://datasets/username/my_dataset/a.txt"],
+        )
+    commit_mock.assert_called_once()
+    ops = commit_mock.call_args.kwargs["operations"]
+    assert [(type(op).__name__, op.path_in_repo) for op in ops] == [
+        ("CommitOperationCopy", "b.txt"),
+        ("CommitOperationCopy", "a.txt"),
+    ]
+
+    # 5. Non-atomic mv rejects create_pr, duplicate destinations, overlapping swaps, and repo tx
+    with (
+        mock_bucket_info(fs),
+        mock_repo_info(fs),
+        patch.object(fs, "info", return_value={"type": "file", "xet_hash": "1" * 64}),
+        patch.object(fs._api, "batch_bucket_files") as batch_mock,
+        patch.object(fs._api, "create_commit") as commit_mock,
+    ):
+        with pytest.raises(ValueError, match="create_pr"):
+            fs.mv(
+                ["hf://buckets/username/my_bucket/a.txt"],
+                ["hf://datasets/username/my_dataset/a.txt"],
+                create_pr=True,
+            )
+        with pytest.raises(ValueError, match="Overlapping"):
+            fs.mv(
+                ["hf://buckets/username/my_bucket/a.txt", "hf://buckets/username/my_bucket/b.txt"],
+                ["hf://buckets/username/my_bucket/b.txt", "hf://buckets/username/my_bucket/a.txt"],
+            )
+        with pytest.raises(ValueError, match="Duplicate destinations"):
+            fs.mv(
+                ["hf://buckets/username/my_bucket/a.txt", "hf://buckets/username/my_bucket/b.txt"],
+                ["hf://buckets/username/my_bucket/b.txt", "hf://buckets/username/my_bucket/b.txt"],
+            )
+        # Leading "./" repo alias is a clean no-op self-move (never copies onto itself then deletes!)
+        fs.mv("hf://datasets/username/my_dataset/a.txt", "hf://datasets/username/my_dataset/./a.txt")
+        with fs.transaction:
+            with pytest.raises(NotImplementedError):
+                fs.mv(["hf://datasets/username/my_dataset/a.txt"], ["hf://buckets/username/my_bucket/a.txt"])
+    batch_mock.assert_not_called()
+    commit_mock.assert_not_called()
+
+    # Cross-repo copy forwards create_pr/parent_commit and scopes default commit message to dest
+    with (
+        mock_repo_info(fs),
+        patch.object(fs, "info", return_value={"type": "file"}),
+        patch.object(fs, "open", return_value=io.BytesIO(b"data")),
+        patch.object(fs._api, "upload_file") as upload_mock,
+    ):
+        fs.copy(
+            ["hf://username/my_model/secret_src.txt"],
+            ["hf://datasets/username/my_dataset/dst.txt"],
+            create_pr=True,
+            parent_commit="abc",
+        )
+    upload_mock.assert_called_once()
+    kw = upload_mock.call_args.kwargs
+    assert kw["create_pr"] is True and kw["parent_commit"] == "abc"
+    assert "secret_src" not in kw["commit_message"]
+
+    # 6. Recursive directory self-move is a no-op; moving dir into own subdir raises ValueError
+    with (
+        mock_bucket_info(fs),
+        patch.object(fs, "info", return_value={"type": "directory"}),
+        patch.object(fs._api, "batch_bucket_files") as batch_mock,
+    ):
+        fs.mv("hf://buckets/username/my_bucket/dir", "buckets/username/my_bucket/dir", recursive=True)
+        with pytest.raises(ValueError, match="own subdirectory"):
+            fs.mv("hf://buckets/username/my_bucket/dir", "hf://buckets/username/my_bucket/dir/sub", recursive=True)
+    batch_mock.assert_not_called()
+
+    # 7. on_error="ignore" skips missing source; on_error="raise" raises FileNotFoundError
+    def _info_one_missing(p, **kw):
+        if p.endswith("missing.txt"):
+            raise FileNotFoundError(p)
+        return {"type": "file", "xet_hash": "a" * 64}
+
+    with (
+        mock_bucket_info(fs),
+        patch.object(fs, "info", side_effect=_info_one_missing),
+        patch.object(fs._api, "batch_bucket_files") as batch_mock,
+    ):
+        fs.copy(
+            ["hf://buckets/username/my_bucket/ok.txt", "hf://buckets/username/my_bucket/missing.txt"],
+            ["hf://buckets/username/my_bucket/dst_ok.txt", "hf://buckets/username/my_bucket/dst_missing.txt"],
+            on_error="ignore",
+        )
+        batch_mock.assert_called_once_with(
+            "username/my_bucket", add=None, copy=[("bucket", "username/my_bucket", "a" * 64, "dst_ok.txt")]
+        )
+        with pytest.raises(FileNotFoundError):
+            fs.copy(
+                ["hf://buckets/username/my_bucket/ok.txt", "hf://buckets/username/my_bucket/missing.txt"],
+                ["hf://buckets/username/my_bucket/dst_ok.txt", "hf://buckets/username/my_bucket/dst_missing.txt"],
+                on_error="raise",
+            )
+
+
+def test_rm_accepts_list_invalidates_subtree_and_scopes_commit_messages():
+    fs = HfFileSystem(skip_instance_cache=True)
+    fs.dircache["buckets/username/my_bucket/dir"] = []
+    fs.dircache["buckets/username/my_bucket/dir/sub"] = [{"name": "buckets/username/my_bucket/dir/sub/f.txt"}]
+    with (
+        mock_bucket_info(fs),
+        mock_repo_info(fs),
+        patch.object(fs, "expand_path", side_effect=lambda p, **kw: p if isinstance(p, list) else [p]),
+        patch.object(fs, "isdir", return_value=False),
+        patch.object(fs._api, "batch_bucket_files") as batch_mock,
+        patch.object(fs._api, "create_commit") as commit_mock,
+    ):
+        fs.rm(
+            [
+                "hf://buckets/username/my_bucket/dir",
+                "hf://datasets/username/my_dataset/public_file.txt",
+            ],
+            recursive=True,
+        )
+    batch_mock.assert_called_once_with("username/my_bucket", delete=["dir"])
+    commit_mock.assert_called_once()
+    assert "my_bucket" not in commit_mock.call_args.kwargs["commit_message"]
+    assert "buckets/username/my_bucket/dir" not in fs.dircache
+    assert "buckets/username/my_bucket/dir/sub" not in fs.dircache
 
 
 @pytest.mark.parametrize(

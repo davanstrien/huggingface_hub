@@ -25,7 +25,7 @@ from fsspec.utils import isfilelike, other_paths
 from . import constants
 from ._bucket_live_follow import BUCKET_FOLLOWERS, BUCKET_FOLLOWERS_LOCK, BucketFileChange, BucketFollower
 from ._buckets import BucketFile, BucketFolder, _apply_executable_bit
-from ._commit_api import CommitOperationAdd, CommitOperationCopy, CommitOperationDelete
+from ._commit_api import CommitOperationAdd, CommitOperationCopy, CommitOperationDelete, _validate_path_in_repo
 from ._local_folder import _validate_relative_filename
 from .errors import (
     BucketNotFoundError,
@@ -650,7 +650,7 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
                 self._bucket_exists_cache = {k: v for k, v in self._bucket_exists_cache.items() if v[0]}
                 return
             path = resolved_path.unresolve()
-            self._invalidate_dircache_ancestors(path)
+            self._invalidate_dircache_subtree(path)
 
             # Only clear repo cache if path is to repo root
             if not resolved_path.path:
@@ -670,6 +670,14 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
             self.dircache.pop(path, None)
             path = self._parent(path)
 
+    def _invalidate_dircache_subtree(self, path: str) -> None:
+        """Drop the cached listing of `path`, its ancestors, and any cached descendants."""
+        prefix = path + "/"
+        for cached_path in list(self.dircache):
+            if cached_path.startswith(prefix):
+                self.dircache.pop(cached_path, None)
+        self._invalidate_dircache_ancestors(path)
+
     def _invalidate_bucket_tree(self, bucket_id: str) -> None:
         """Drop every cached listing belonging to a bucket."""
         root = f"buckets/{bucket_id}"
@@ -688,10 +696,7 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
         """
         root = f"buckets/{bucket_id}"
         for change in changes:
-            path = f"{root}/{change.path}"
-            for cached_path in [cached for cached in self.dircache if cached.startswith(path + "/")]:
-                self.dircache.pop(cached_path, None)
-            self._invalidate_dircache_ancestors(path)
+            self._invalidate_dircache_subtree(f"{root}/{change.path}")
 
     def _ensure_bucket_follower(self, bucket_id: str) -> None:
         """Subscribe to the live-follow thread of a bucket, shared by all instances with the same endpoint and token."""
@@ -767,16 +772,63 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
             )
         self.invalidate_cache(path=resolved_path.unresolve())
 
+    def _delete_resolved(
+        self,
+        resolved_files: list[HfFileSystemResolvedRepositoryPath | HfFileSystemResolvedBucketPath],
+        *,
+        invalidate_roots: Iterable[str] = (),
+        **kwargs,
+    ) -> None:
+        """Delete already-resolved literal files in batched calls per bucket or repo/revision."""
+        buckets: dict[str, list[HfFileSystemResolvedBucketPath]] = {}
+        repos: dict[tuple[str, str, str], list[HfFileSystemResolvedRepositoryPath]] = {}
+        for rp in resolved_files:
+            if isinstance(rp, HfFileSystemResolvedBucketPath):
+                buckets.setdefault(rp.bucket_id, []).append(rp)
+            else:
+                repos.setdefault((rp.repo_type, rp.repo_id, rp.revision), []).append(rp)
+
+        if self._intrans and repos:
+            # See https://github.com/huggingface/huggingface_hub/issues/1733
+            raise NotImplementedError("Transactional commits are only supported for buckets.")
+
+        try:
+            for bucket_id, entries in buckets.items():
+                unique_paths = list(dict.fromkeys(rp.path for rp in entries))
+                self._api.batch_bucket_files(bucket_id, delete=unique_paths)
+
+            for (repo_type, repo_id, rev), entries in repos.items():
+                unique_paths = list(dict.fromkeys(rp.path_in_repo for rp in entries))
+                operations = [CommitOperationDelete(path_in_repo=p) for p in unique_paths]
+                default_message = (
+                    f"Delete {unique_paths[0]} with huggingface_hub"
+                    if len(unique_paths) == 1
+                    else f"Delete {len(unique_paths)} files with huggingface_hub"
+                )
+                self._create_commit(
+                    repo_id=repo_id,
+                    repo_type=repo_type,
+                    revision=rev,
+                    operations=operations,
+                    default_message=default_message,
+                    kwargs=kwargs,
+                )
+        finally:
+            for rp in resolved_files:
+                self._invalidate_dircache_ancestors(rp.unresolve())
+            for root in dict.fromkeys(invalidate_roots):
+                self._invalidate_dircache_subtree(root)
+
     def rm(
         self,
-        path: str,
+        path: str | list[str],
         recursive: bool = False,
         maxdepth: int | None = None,
         revision: str | None = None,
         **kwargs,
     ) -> None:
         """
-        Delete files from a repository.
+        Delete files from a repository or bucket.
 
         For more details, refer to [fsspec documentation](https://filesystem-spec.readthedocs.io/en/latest/api.html#fsspec.spec.AbstractFileSystem.rm).
 
@@ -784,8 +836,8 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
         > Note: When possible, use `HfApi.delete_file()` for better performance.
 
         Args:
-            path (`str`):
-                Path to delete.
+            path (`str` or `list[str]`):
+                Path or list of paths to delete.
             recursive (`bool`, *optional*):
                 If True, delete directory and all its contents. Defaults to False.
             maxdepth (`int`, *optional*):
@@ -794,31 +846,31 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
                 The git revision to delete from.
 
         """
-        resolved_path = self.resolve_path(path, revision=revision)
-        if self._intrans and isinstance(resolved_path, HfFileSystemResolvedRepositoryPath):
+        input_paths = [path] if isinstance(path, str) else list(path)
+        if not input_paths:
+            return
+        resolved_inputs = [self.resolve_path(p, revision=revision) for p in input_paths]
+        if self._intrans and any(isinstance(rp, HfFileSystemResolvedRepositoryPath) for rp in resolved_inputs):
             # See https://github.com/huggingface/huggingface_hub/issues/1733
             raise NotImplementedError("Transactional commits are only supported for buckets.")
-        paths = self.expand_path(path, recursive=recursive, maxdepth=maxdepth, revision=revision)
-        if isinstance(resolved_path, HfFileSystemResolvedBucketPath):
-            delete = [self.resolve_path(path).path for path in paths if not self.isdir(path)]
-            self._api.batch_bucket_files(resolved_path.bucket_id, delete=delete)
-        else:
-            paths_in_repo = [self.resolve_path(path).path for path in paths if not self.isdir(path)]
-            operations = [CommitOperationDelete(path_in_repo=path_in_repo) for path_in_repo in paths_in_repo]
-            commit_message = f"Delete {path} "
-            commit_message += "recursively " if recursive else ""
-            commit_message += f"up to depth {maxdepth} " if maxdepth is not None else ""
-            # TODO: use `commit_description` to list all the deleted paths?
-            self._api.create_commit(
-                repo_id=resolved_path.repo_id,
-                repo_type=resolved_path.repo_type,
-                token=self.token,
-                operations=operations,
-                revision=resolved_path.revision,
-                commit_message=kwargs.get("commit_message", commit_message),
-                commit_description=kwargs.get("commit_description"),
-            )
-        self.invalidate_cache(path=resolved_path.unresolve())
+
+        qualified = (
+            self._qualify_remote_path(path, revision)
+            if isinstance(path, str)
+            else [self._qualify_remote_path(p, revision) for p in path]
+        )
+        expanded = self.expand_path(qualified, recursive=recursive, maxdepth=maxdepth, revision=revision)
+        resolved_files: list[HfFileSystemResolvedRepositoryPath | HfFileSystemResolvedBucketPath] = []
+        for p in expanded:
+            rp = self.resolve_path(p, revision=revision)
+            if not self.isdir(rp.unresolve()):
+                resolved_files.append(rp)
+
+        self._delete_resolved(
+            resolved_files,
+            invalidate_roots=[rp.unresolve() for rp in resolved_inputs],
+            **kwargs,
+        )
 
     def _create_commit(
         self,
@@ -836,7 +888,7 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
             token=self.token,
             operations=operations,
             revision=revision,
-            commit_message=kwargs.get("commit_message") or default_message,
+            commit_message=kwargs.get("commit_message", default_message),
             commit_description=kwargs.get("commit_description"),
             create_pr=kwargs.get("create_pr"),
             parent_commit=kwargs.get("parent_commit"),
@@ -865,12 +917,13 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
                     raise FileExistsError(f"Duplicate destination in create mode: {resolved_path.unresolve()}")
                 bucket_map[resolved_path.path] = (resolved_path, payload)
             else:
+                norm_path = _validate_path_in_repo(resolved_path.path_in_repo)
                 repo_map = repos.setdefault(
                     (resolved_path.repo_type, resolved_path.repo_id, resolved_path.revision), {}
                 )
-                if mode == "create" and resolved_path.path_in_repo in repo_map:
+                if mode == "create" and norm_path in repo_map:
                     raise FileExistsError(f"Duplicate destination in create mode: {resolved_path.unresolve()}")
-                repo_map[resolved_path.path_in_repo] = (resolved_path, payload)
+                repo_map[norm_path] = (resolved_path, payload)
 
         if mode == "create":
             for bucket_id, entries in buckets.items():
@@ -1015,11 +1068,13 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
                 if isinstance(dst, (str, os.PathLike))
                 else [make_path_posix(os.fspath(p)) for p in dst]
             )
+            dst_has_trailing = isinstance(dst_arg, str) and trailing_sep(dst_arg)
         else:
+            dst_has_trailing = isinstance(dst, str) and trailing_sep(dst)
             dst_arg = self._strip_protocol(dst) if isinstance(dst, str) else [self._strip_protocol(p) for p in dst]
 
         source_is_file = len(srcs) == 1
-        dest_is_dir = isinstance(dst_arg, str) and (trailing_sep(dst_arg) or dst_is_dir_fn(dst_arg))
+        dest_is_dir = isinstance(dst_arg, str) and (dst_has_trailing or dst_is_dir_fn(dst_arg))
         exists = isinstance(src_arg, str) and (
             (has_magic(src_arg) and source_is_file)
             or (not has_magic(src_arg) and dest_is_dir and not trailing_sep(src_arg))
@@ -1497,6 +1552,9 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
             self.invalidate_cache(path=resolved_path2.unresolve())
             return
 
+        if self.info(path1, revision=revision)["type"] == "directory":
+            return  # Folders are implicit in git repos (fsspec's recursive copy calls cp_file on them too)
+
         same_repo = (
             resolved_path1.repo_type == resolved_path2.repo_type and resolved_path1.repo_id == resolved_path2.repo_id
         )
@@ -1530,9 +1588,282 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
                 revision=resolved_path2.revision,
                 commit_message=kwargs.get("commit_message", commit_message),
                 commit_description=kwargs.get("commit_description"),
+                create_pr=kwargs.get("create_pr"),
+                parent_commit=kwargs.get("parent_commit"),
             )
         self.invalidate_cache(path=resolved_path1.unresolve())
         self.invalidate_cache(path=resolved_path2.unresolve())
+
+    @staticmethod
+    def _canonical_path_key(
+        rp: HfFileSystemResolvedRepositoryPath | HfFileSystemResolvedBucketPath,
+    ) -> tuple[str, ...]:
+        if isinstance(rp, HfFileSystemResolvedBucketPath):
+            return ("bucket", rp.bucket_id, rp.path)
+        norm_path = _validate_path_in_repo(rp.path_in_repo) if rp.path_in_repo else ""
+        return ("repo", rp.repo_type, rp.repo_id, rp.revision, norm_path)
+
+    def copy(
+        self,
+        path1: str | list[str],
+        path2: str | list[str],
+        recursive: bool = False,
+        maxdepth: int | None = None,
+        on_error: str | None = None,
+        revision: str | None = None,
+        **kwargs,
+    ) -> None:
+        """
+        Copy file(s) or directories within or between buckets and repositories in batched API calls/commits.
+
+        For more details, refer to [fsspec documentation](https://filesystem-spec.readthedocs.io/en/latest/api.html#fsspec.spec.AbstractFileSystem.copy).
+        """
+        if on_error is None:
+            on_error = "ignore" if recursive else "raise"
+        elif on_error not in ("raise", "ignore"):
+            raise ValueError(f"Unsupported on_error: {on_error!r}. Expected 'raise' or 'ignore'.")
+
+        pairs = self._map_transfer_paths(
+            path1,
+            path2,
+            src_fs=self,
+            dst_is_dir_fn=lambda p: self._remote_isdir(p, revision=revision),
+            recursive=recursive,
+            maxdepth=maxdepth,
+            revision=revision,
+        )
+        if not pairs:
+            return
+
+        bucket_copies: dict[str, list[tuple[str, str, str, str]]] = {}
+        bucket_adds: dict[str, list[tuple[bytes, str]]] = {}
+        bucket_dsts: dict[str, list[HfFileSystemResolvedBucketPath]] = {}
+        repo_ops: dict[tuple[str, str, str], list[tuple[CommitOperationCopy, HfFileSystemResolvedRepositoryPath]]] = {}
+        cross_repo_pairs: list[tuple[HfFileSystemResolvedRepositoryPath, HfFileSystemResolvedRepositoryPath]] = []
+
+        for src, dst in pairs:
+            # Resolve destination outside the `on_error` handler so missing destination repos/buckets always raise.
+            rp2 = self.resolve_path(dst, revision=revision)
+            try:
+                rp1 = self.resolve_path(src, revision=revision)
+                source_info = self.info(rp1.unresolve())
+            except FileNotFoundError:
+                if on_error == "raise":
+                    raise
+                continue
+            if source_info["type"] == "directory":
+                continue
+
+            if isinstance(rp2, HfFileSystemResolvedBucketPath):
+                if isinstance(rp1, HfFileSystemResolvedBucketPath):
+                    src_type, src_id = "bucket", rp1.bucket_id
+                else:
+                    src_type, src_id = rp1.repo_type, rp1.repo_id
+                if (xet_hash := source_info.get("xet_hash")) is not None:
+                    bucket_copies.setdefault(rp2.bucket_id, []).append((src_type, src_id, xet_hash, rp2.path))
+                else:
+                    with self.open(rp1.unresolve(), "rb") as f:
+                        content = f.read()
+                    bucket_adds.setdefault(rp2.bucket_id, []).append((content, rp2.path))
+                bucket_dsts.setdefault(rp2.bucket_id, []).append(rp2)
+            else:
+                if self._intrans:
+                    raise NotImplementedError("Transactional commits are only supported for buckets.")
+                if isinstance(rp1, HfFileSystemResolvedBucketPath):
+                    op = CommitOperationCopy(
+                        src_path_in_repo=rp1.path,
+                        path_in_repo=rp2.path_in_repo,
+                        src_repo_id=rp1.bucket_id,
+                        src_repo_type="bucket",
+                    )
+                    repo_ops.setdefault((rp2.repo_type, rp2.repo_id, rp2.revision), []).append((op, rp2))
+                elif rp1.repo_type == rp2.repo_type and rp1.repo_id == rp2.repo_id:
+                    op = CommitOperationCopy(
+                        src_path_in_repo=rp1.path_in_repo,
+                        path_in_repo=rp2.path_in_repo,
+                        src_revision=rp1.revision,
+                    )
+                    repo_ops.setdefault((rp2.repo_type, rp2.repo_id, rp2.revision), []).append((op, rp2))
+                else:
+                    # Cross-repo transfers keep cp_file() compatibility (V2->V1 and cross-region repos).
+                    cross_repo_pairs.append((rp1, rp2))
+
+        for bucket_id, dsts in bucket_dsts.items():
+            try:
+                self._api.batch_bucket_files(
+                    bucket_id,
+                    add=bucket_adds.get(bucket_id) or None,
+                    copy=bucket_copies.get(bucket_id) or None,
+                )
+            finally:
+                for rp2 in dsts:
+                    self._invalidate_dircache_ancestors(rp2.unresolve())
+
+        for (repo_type, repo_id, rev), entries in repo_ops.items():
+            operations = [op for op, _ in entries]
+            default_message = (
+                f"Copy {entries[0][1].path_in_repo} with huggingface_hub"
+                if len(operations) == 1
+                else f"Copy {len(operations)} files with huggingface_hub"
+            )
+            self._create_commit(
+                repo_id=repo_id,
+                repo_type=repo_type,
+                revision=rev,
+                operations=operations,
+                default_message=default_message,
+                kwargs=kwargs,
+            )
+            for _, rp2 in entries:
+                self._invalidate_dircache_ancestors(rp2.unresolve())
+
+        for rp1, rp2 in cross_repo_pairs:
+            cross_kwargs = dict(kwargs)
+            cross_kwargs["commit_message"] = (
+                cross_kwargs.get("commit_message") or f"Copy {rp2.path_in_repo} with huggingface_hub"
+            )
+            self.cp_file(rp1.unresolve(), rp2.unresolve(), **cross_kwargs)
+
+    def mv(
+        self,
+        path1: str | list[str],
+        path2: str | list[str],
+        recursive: bool = False,
+        maxdepth: int | None = None,
+        revision: str | None = None,
+        **kwargs,
+    ) -> None:
+        """
+        Move/rename file(s) or directories.
+
+        Same-repository moves run in a single atomic `HfApi.create_commit([CommitOperationCopy, CommitOperationDelete])`.
+        Bucket and cross-target moves run a batched copy first and delete literal source files only after copy succeeds.
+
+        For more details, refer to [fsspec documentation](https://filesystem-spec.readthedocs.io/en/latest/api.html#fsspec.spec.AbstractFileSystem.mv).
+        """
+        invalidate_roots: list[str] = []
+        if isinstance(path1, str) and isinstance(path2, str):
+            rp1_root = self.resolve_path(path1, revision=revision)
+            rp2_root = self.resolve_path(path2, revision=revision)
+            u1, u2 = rp1_root.unresolve(), rp2_root.unresolve()
+            if self._canonical_path_key(rp1_root) == self._canonical_path_key(rp2_root) and (
+                not trailing_sep(path2) or self._remote_isdir(u1)
+            ):
+                return
+            if u2.startswith(u1 + "/") and self._remote_isdir(u1):
+                raise ValueError(f"Cannot move '{path1}' into its own subdirectory '{path2}'.")
+            invalidate_roots.extend((u1, u2))
+
+        pairs = self._map_transfer_paths(
+            path1,
+            path2,
+            src_fs=self,
+            dst_is_dir_fn=lambda p: self._remote_isdir(p, revision=revision),
+            recursive=recursive,
+            maxdepth=maxdepth,
+            revision=revision,
+        )
+        all_file_pairs: list[
+            tuple[
+                HfFileSystemResolvedRepositoryPath | HfFileSystemResolvedBucketPath,
+                HfFileSystemResolvedRepositoryPath | HfFileSystemResolvedBucketPath,
+            ]
+        ] = []
+        for src, dst in pairs:
+            rp1 = self.resolve_path(src, revision=revision)
+            rp2 = self.resolve_path(dst, revision=revision)
+            if self._remote_isdir(rp1.unresolve()):
+                continue
+            # Ensure source exists before any mutation.
+            self.info(rp1.unresolve())
+            all_file_pairs.append((rp1, rp2))
+
+        if not all_file_pairs:
+            return
+
+        # Validate destination uniqueness across ALL pairs (including self-pairs like [a, b] -> [b, b]) before filtering.
+        all_dst_keys = [self._canonical_path_key(rp2) for _, rp2 in all_file_pairs]
+        if len(set(all_dst_keys)) != len(all_dst_keys):
+            raise ValueError("Duplicate destinations are not supported for move operations.")
+
+        file_pairs = [
+            (rp1, rp2) for rp1, rp2 in all_file_pairs if self._canonical_path_key(rp1) != self._canonical_path_key(rp2)
+        ]
+        if not file_pairs:
+            return
+
+        if self._intrans and any(
+            isinstance(rp1, HfFileSystemResolvedRepositoryPath) or isinstance(rp2, HfFileSystemResolvedRepositoryPath)
+            for rp1, rp2 in file_pairs
+        ):
+            raise NotImplementedError("Transactional commits are only supported for buckets.")
+
+        # Same-repo + same-revision fast path: 1 atomic commit with Copy + Delete (supports swaps/chains & create_pr).
+        if all(
+            isinstance(rp1, HfFileSystemResolvedRepositoryPath)
+            and isinstance(rp2, HfFileSystemResolvedRepositoryPath)
+            and (rp1.repo_type, rp1.repo_id, rp1.revision)
+            == (rp2.repo_type, rp2.repo_id, rp2.revision)
+            == (file_pairs[0][0].repo_type, file_pairs[0][0].repo_id, file_pairs[0][0].revision)
+            for rp1, rp2 in file_pairs
+        ):
+            first = file_pairs[0][0]
+            assert isinstance(first, HfFileSystemResolvedRepositoryPath)
+            dst_paths = {_validate_path_in_repo(rp2.path_in_repo) for _, rp2 in file_pairs}
+            operations: list[CommitOperationCopy | CommitOperationDelete] = [
+                CommitOperationCopy(
+                    src_path_in_repo=rp1.path,
+                    path_in_repo=rp2.path,
+                    src_revision=first.revision,
+                )
+                for rp1, rp2 in file_pairs
+            ]
+            operations.extend(
+                CommitOperationDelete(path_in_repo=rp1.path)
+                for rp1, _ in file_pairs
+                if _validate_path_in_repo(rp1.path_in_repo) not in dst_paths
+            )
+            default_message = (
+                f"Move {file_pairs[0][0].path} to {file_pairs[0][1].path}"
+                if len(file_pairs) == 1
+                else f"Move {len(file_pairs)} files with huggingface_hub"
+            )
+            self._create_commit(
+                repo_id=first.repo_id,
+                repo_type=first.repo_type,
+                revision=first.revision,
+                operations=operations,
+                default_message=default_message,
+                kwargs=kwargs,
+            )
+            for rp1, rp2 in file_pairs:
+                self._invalidate_dircache_ancestors(rp1.unresolve())
+                self._invalidate_dircache_ancestors(rp2.unresolve())
+            for root in dict.fromkeys(invalidate_roots):
+                self._invalidate_dircache_subtree(root)
+            return
+
+        # Non-atomic moves (same-bucket or cross-target): fail closed on create_pr or src/dst overlap.
+        if kwargs.get("create_pr"):
+            raise ValueError("`create_pr=True` is only supported for same-repository moves.")
+        src_keys = {self._canonical_path_key(rp1) for rp1, _ in all_file_pairs}
+        dst_keys = set(all_dst_keys)
+        if src_keys & dst_keys:
+            raise ValueError("Overlapping sources and destinations are only supported for same-repository moves.")
+
+        copy_kwargs = {k: v for k, v in kwargs.items() if k != "on_error"}
+        self.copy(
+            [rp1.unresolve() for rp1, _ in file_pairs],
+            [rp2.unresolve() for _, rp2 in file_pairs],
+            on_error="raise",
+            **copy_kwargs,
+        )
+        # Delete exact literal source files ONLY after the entire copy succeeded (never re-glob through rm()).
+        self._delete_resolved(
+            [rp1 for rp1, _ in file_pairs],
+            invalidate_roots=invalidate_roots,
+            **copy_kwargs,
+        )
 
     def modified(self, path: str, **kwargs) -> datetime:
         """
@@ -1612,7 +1943,7 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
             parent_path = self._parent(path)
             # Fill the cache with cheap call
             self.ls(parent_path, refresh=refresh)
-            out1 = [o for o in self.dircache[parent_path] if o["name"] == path]
+            out1 = [o for o in self.dircache.get(parent_path, []) if o["name"] == path]
             if not out1:
                 # A parent listing can miss a file that exists: writes from other threads, processes or machines
                 # cannot invalidate the listings cached by this instance, and a fresh listing can briefly lag
@@ -1858,7 +2189,7 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
                 os.makedirs(os.path.dirname(dst) or os.curdir, exist_ok=True)
                 bucket_batches.setdefault(rp.bucket_id, []).append((rp.path, dst))
             else:
-                other_pairs.append((src, dst))
+                other_pairs.append((rp.unresolve(), dst))
 
         callback.set_size(len(file_entries))
         for bucket_id, files in bucket_batches.items():
