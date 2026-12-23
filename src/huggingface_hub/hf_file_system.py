@@ -23,7 +23,7 @@ from fsspec.utils import isfilelike
 from . import constants
 from ._bucket_live_follow import BUCKET_FOLLOWERS, BUCKET_FOLLOWERS_LOCK, BucketFileChange, BucketFollower
 from ._buckets import BucketFile, BucketFolder, _apply_executable_bit
-from ._commit_api import CommitOperationCopy, CommitOperationDelete
+from ._commit_api import CommitOperationAdd, CommitOperationCopy, CommitOperationDelete
 from ._local_folder import _validate_relative_filename
 from .errors import (
     BucketNotFoundError,
@@ -34,7 +34,15 @@ from .errors import (
 )
 from .file_download import hf_hub_url, http_get, xet_get
 from .hf_api import SPECIAL_REFS_REVISION_REGEX, HfApi, LastCommitInfo, RepoFile, RepoFolder
-from .utils import HFValidationError, XetFileData, hf_raise_for_status, http_backoff, http_stream_backoff, parse_hf_uri
+from .utils import (
+    HFValidationError,
+    XetFileData,
+    chunk_iterable,
+    hf_raise_for_status,
+    http_backoff,
+    http_stream_backoff,
+    parse_hf_uri,
+)
 from .utils._runtime import is_xet_available
 from .utils._xet import XetTokenType, xet_connection_info_refresh_url
 from .utils.insecure_hashlib import md5
@@ -85,6 +93,14 @@ class HfFileSystemResolvedBucketPath(HfFileSystemResolvedPath):
 
     def __post_init__(self):
         self.root = "buckets/" + self.bucket_id
+
+
+def _as_bytes(value: Any) -> bytes:
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, (bytearray, memoryview)):
+        return memoryview(value).tobytes()
+    raise TypeError(f"a bytes-like object is required, not '{type(value).__name__}'")
 
 
 # We need to improve fsspec.spec._Cached which is AbstractFileSystem's metaclass
@@ -792,6 +808,114 @@ class HfFileSystem(fsspec.AbstractFileSystem, metaclass=_Cached):  # ty: ignore[
                 commit_description=kwargs.get("commit_description"),
             )
         self.invalidate_cache(path=resolved_path.unresolve())
+
+    def _pipe_items(
+        self,
+        items: Iterable[tuple[str, bytes]],
+        *,
+        mode: str = "overwrite",
+        revision: str | None = None,
+        **kwargs,
+    ) -> None:
+        if mode not in ("overwrite", "create"):
+            raise ValueError(f"Unsupported mode: {mode!r}. Expected 'overwrite' or 'create'.")
+
+        buckets: dict[str, dict[str, tuple[HfFileSystemResolvedBucketPath, bytes]]] = {}
+        repos: dict[tuple[str, str, str], dict[str, tuple[HfFileSystemResolvedRepositoryPath, bytes]]] = {}
+        for raw_path, raw_value in items:
+            data = _as_bytes(raw_value)
+            resolved_path = self.resolve_path(raw_path, revision=revision)
+            if not resolved_path.path:
+                raise IsADirectoryError(f"Cannot write bytes to directory path: {raw_path}")
+            if isinstance(resolved_path, HfFileSystemResolvedBucketPath):
+                buckets.setdefault(resolved_path.bucket_id, {})[resolved_path.path] = (resolved_path, data)
+            else:
+                repos.setdefault((resolved_path.repo_type, resolved_path.repo_id, resolved_path.revision), {})[
+                    resolved_path.path_in_repo
+                ] = (resolved_path, data)
+
+        if mode == "create":
+            for bucket_id, entries in buckets.items():
+                if existing := next(iter(self._api.get_bucket_paths_info(bucket_id, list(entries))), None):
+                    raise FileExistsError(f"File already exists: buckets/{bucket_id}/{existing.path}")
+            for (repo_type, repo_id, rev), entries in repos.items():
+                for chunk in chunk_iterable(list(entries), 1000):
+                    if existing_paths := self._api.get_paths_info(
+                        repo_id, list(chunk), revision=rev, repo_type=repo_type
+                    ):
+                        raise FileExistsError(f"File already exists: {existing_paths[0].path}")
+
+        for bucket_id, entries in buckets.items():
+            self._api.batch_bucket_files(bucket_id, add=[(data, rp.path) for rp, data in entries.values()])
+            for rp, _ in entries.values():
+                self._invalidate_dircache_ancestors(rp.unresolve())
+
+        for (repo_type, repo_id, rev), entries in repos.items():
+            operations = [
+                CommitOperationAdd(path_in_repo=rp.path_in_repo, path_or_fileobj=data) for rp, data in entries.values()
+            ]
+            default_message = (
+                f"Upload {operations[0].path_in_repo} with huggingface_hub"
+                if len(operations) == 1
+                else f"Upload {len(operations)} files with huggingface_hub"
+            )
+            self._api.create_commit(
+                repo_id=repo_id,
+                repo_type=repo_type,
+                token=self.token,
+                operations=operations,
+                revision=rev,
+                commit_message=kwargs.get("commit_message") or default_message,
+                commit_description=kwargs.get("commit_description"),
+                create_pr=kwargs.get("create_pr"),
+                parent_commit=kwargs.get("parent_commit"),
+            )
+            for rp, _ in entries.values():
+                self._invalidate_dircache_ancestors(rp.unresolve())
+
+    def pipe_file(
+        self,
+        path: str,
+        value: bytes,
+        mode: str = "overwrite",
+        revision: str | None = None,
+        **kwargs,
+    ) -> None:
+        """
+        Write bytes to a file (also powers `write_bytes()`).
+
+        For more details, refer to [fsspec documentation](https://filesystem-spec.readthedocs.io/en/latest/api.html#fsspec.spec.AbstractFileSystem.pipe_file).
+        """
+        if self._intrans:
+            return super().pipe_file(path, value, mode=mode, revision=revision, **kwargs)
+        self._pipe_items([(path, value)], mode=mode, revision=revision, **kwargs)
+
+    def pipe(
+        self,
+        path: str | dict[str, bytes],
+        value: bytes | None = None,
+        mode: str = "overwrite",
+        revision: str | None = None,
+        **kwargs,
+    ) -> None:
+        """
+        Write bytes to one or several files.
+
+        When `path` is a dict, entries are grouped by target (bucket, or repository + revision) and uploaded in one
+        `HfApi.batch_bucket_files()` or `HfApi.create_commit()` call per target.
+
+        For more details, refer to [fsspec documentation](https://filesystem-spec.readthedocs.io/en/latest/api.html#fsspec.spec.AbstractFileSystem.pipe).
+        """
+        if isinstance(path, str):
+            if mode not in ("overwrite", "create"):
+                raise ValueError(f"Unsupported mode: {mode!r}. Expected 'overwrite' or 'create'.")
+            self.pipe_file(path, _as_bytes(value), mode=mode, revision=revision, **kwargs)
+            return
+        if not isinstance(path, dict):
+            raise ValueError("path must be str or dict")
+        if self._intrans:
+            return super().pipe(path, value, mode=mode, revision=revision, **kwargs)
+        self._pipe_items(path.items(), mode=mode, revision=revision, **kwargs)
 
     def ls(
         self, path: str, detail: bool = True, refresh: bool = False, revision: str | None = None, **kwargs

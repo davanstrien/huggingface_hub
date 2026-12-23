@@ -16,6 +16,7 @@ import fsspec
 import pytest
 
 from huggingface_hub import HfApi, constants, hf_file_system
+from huggingface_hub._commit_api import CommitOperationAdd
 from huggingface_hub.errors import BucketNotFoundError, RepositoryNotFoundError, RevisionNotFoundError
 from huggingface_hub.hf_api import RepoFile, RepoFolder
 from huggingface_hub.hf_file_system import (
@@ -512,6 +513,31 @@ class _HfFileSystemBaseRWTests(_HfFileSystemBaseTests):
             assert f.read() == b"dummy binary data"
         self._check_info_fields(self.hffs.info(self.hf_path + "/data/binary_data_copy.bin"))
 
+    def test_pipe_file_and_batch(self):
+        # Single file (pipe_file + write_bytes + mode="create")
+        path = self.hf_path + "/data/piped.txt"
+        self.hffs.pipe_file(path, b"piped data")
+        assert self.hffs.cat(path) == b"piped data"
+        with pytest.raises(FileExistsError):
+            self.hffs.pipe_file(path, b"other", mode="create")
+        self.hffs.write_bytes(self.hf_path + "/data/written.txt", b"written data")
+        assert self.hffs.cat(self.hf_path + "/data/written.txt") == b"written data"
+
+        # Batched dict across nested dirs + mode="create" collision rollback
+        batch = {
+            self.hf_path + "/data/batch/one.txt": b"one",
+            self.hf_path + "/data/batch/nested/two.txt": b"two",
+        }
+        self.hffs.pipe(batch)
+        for p, expected in batch.items():
+            assert self.hffs.cat(p) == expected
+        with pytest.raises(FileExistsError):
+            self.hffs.pipe(
+                {self.hf_path + "/data/batch/new.txt": b"new", self.hf_path + "/data/batch/one.txt": b"dup"},
+                mode="create",
+            )
+        assert not self.hffs.exists(self.hf_path + "/data/batch/new.txt", refresh=True)
+
 
 class _HfFileSystemRepositoryChecks:
     __test__ = False
@@ -897,9 +923,11 @@ def mock_repo_info(fs: HfFileSystem):
     return patch.object(fs._api, "repo_info", _inner)
 
 
-def mock_bucket_info(fs: HfFileSystem):
+def mock_bucket_info(fs: HfFileSystem, bucket_ids: list[str] | None = None):
+    allowed = bucket_ids if bucket_ids is not None else ["username/my_bucket"]
+
     def _inner(bucket_id: str, *_, **kwargs):
-        if bucket_id not in ["username/my_bucket"]:
+        if bucket_id not in allowed:
             raise BucketNotFoundError(bucket_id, response=Mock())
 
     return patch.object(fs._api, "bucket_info", _inner)
@@ -983,6 +1011,202 @@ def test_open_exclusive_create_missing_file_uploads():
         with fs.open("hf://datasets/username/my_dataset/file.txt", "xb") as f:
             f.write(b"first")
         upload_mock.assert_called_once()
+
+
+@pytest.mark.parametrize("value", [b"hello", bytearray(b"hello"), memoryview(b"hXeXlXlXo")[::2]])
+def test_pipe_file_and_write_bytes_no_tempfiles(value):
+    fs = HfFileSystem(skip_instance_cache=True)
+    fs.dircache["datasets/username/my_dataset@dev"] = []
+    fs.dircache["buckets/username/my_bucket/dir"] = []
+    with (
+        mock_repo_info(fs),
+        mock_bucket_info(fs),
+        patch.object(tempfile, "NamedTemporaryFile", side_effect=AssertionError("unexpected tempfile")),
+        patch.object(fs._api, "create_commit") as commit_mock,
+        patch.object(fs._api, "batch_bucket_files") as batch_mock,
+    ):
+        fs.pipe_file(
+            "hf://datasets/username/my_dataset/file.txt",
+            value,
+            revision="dev",
+            commit_message="msg",
+            commit_description="desc",
+            create_pr=True,
+            parent_commit="abc",
+        )
+        fs.pipe("hf://buckets/username/my_bucket/dir/file.txt", value)
+        fs.write_bytes("hf://buckets/username/my_bucket/wb.txt", b"wb")
+
+    commit_mock.assert_called_once()
+    kw = commit_mock.call_args.kwargs
+    assert (kw["repo_id"], kw["repo_type"], kw["revision"], kw["token"]) == (
+        "username/my_dataset",
+        "dataset",
+        "dev",
+        fs.token,
+    )
+    assert (kw["commit_message"], kw["commit_description"], kw["create_pr"], kw["parent_commit"]) == (
+        "msg",
+        "desc",
+        True,
+        "abc",
+    )
+    assert [(op.path_in_repo, op.path_or_fileobj) for op in kw["operations"]] == [("file.txt", b"hello")]
+    assert batch_mock.call_args_list[0].args == ("username/my_bucket",)
+    assert batch_mock.call_args_list[0].kwargs == {"add": [(b"hello", "dir/file.txt")]}
+    assert batch_mock.call_args_list[1].kwargs == {"add": [(b"wb", "wb.txt")]}
+    assert "datasets/username/my_dataset@dev" not in fs.dircache
+    assert "buckets/username/my_bucket/dir" not in fs.dircache
+
+
+def test_pipe_dict_batches_by_target_and_deduplicates_paths():
+    fs = HfFileSystem(skip_instance_cache=True)
+    fs.dircache["buckets/username/my_bucket/dir"] = []
+    fs.dircache["datasets/username/my_dataset/dir"] = []
+    paths = {
+        "hf://buckets/username/my_bucket/dir/a.txt": b"old",
+        "buckets/username/my_bucket/dir/a.txt": b"new",  # duplicate -> last write wins
+        "hf://buckets/username/other_bucket/o.txt": b"o",
+        "hf://datasets/username/my_dataset/dir/m1.txt": b"m1",
+        "hf://datasets/username/my_dataset/dir/m2.txt": b"m2",
+        "hf://datasets/username/my_dataset@dev/d1.txt": b"d1",
+    }
+    with (
+        mock_repo_info(fs),
+        mock_bucket_info(fs, ["username/my_bucket", "username/other_bucket"]),
+        patch.object(tempfile, "NamedTemporaryFile", side_effect=AssertionError("unexpected tempfile")),
+        patch.object(fs._api, "batch_bucket_files") as batch_mock,
+        patch.object(fs._api, "create_commit") as commit_mock,
+    ):
+        fs.pipe(paths)
+
+    assert [c.args[0] for c in batch_mock.call_args_list] == ["username/my_bucket", "username/other_bucket"]
+    assert batch_mock.call_args_list[0].kwargs == {"add": [(b"new", "dir/a.txt")]}
+    assert batch_mock.call_args_list[1].kwargs == {"add": [(b"o", "o.txt")]}
+
+    commits = {c.kwargs["revision"]: c.kwargs for c in commit_mock.call_args_list}
+    assert set(commits) == {"main", "dev"}
+    assert commits["main"]["commit_message"] == "Upload 2 files with huggingface_hub"
+    assert all(isinstance(op, CommitOperationAdd) for op in commits["main"]["operations"])
+    assert [(op.path_in_repo, op.path_or_fileobj) for op in commits["main"]["operations"]] == [
+        ("dir/m1.txt", b"m1"),
+        ("dir/m2.txt", b"m2"),
+    ]
+    assert commits["dev"]["commit_message"] == "Upload d1.txt with huggingface_hub"
+    assert [(op.path_in_repo, op.path_or_fileobj) for op in commits["dev"]["operations"]] == [("d1.txt", b"d1")]
+    assert "buckets/username/my_bucket/dir" not in fs.dircache
+    assert "datasets/username/my_dataset/dir" not in fs.dircache
+
+
+def test_pipe_validation_and_empty_dict():
+    fs = HfFileSystem(skip_instance_cache=True)
+    with (
+        mock_repo_info(fs),
+        mock_bucket_info(fs),
+        patch.object(fs._api, "batch_bucket_files") as batch_mock,
+        patch.object(fs._api, "create_commit") as commit_mock,
+    ):
+        assert fs.pipe({}) is None
+        with pytest.raises(ValueError, match="path must be str or dict"):
+            fs.pipe(["hf://buckets/username/my_bucket/a.txt"])
+        with pytest.raises(ValueError, match="Unsupported mode"):
+            fs.pipe_file("hf://buckets/username/my_bucket/a.txt", b"x", mode="append")
+        for bad_value in ("/etc/passwd", Path("/etc/passwd"), None, 123):
+            with pytest.raises(TypeError, match="bytes-like"):
+                fs.pipe_file("hf://datasets/username/my_dataset/a.txt", bad_value)
+            with pytest.raises(TypeError, match="bytes-like"):
+                fs.pipe({"hf://buckets/username/my_bucket/a.txt": bad_value})
+        for root in ("hf://buckets/username/my_bucket", "hf://datasets/username/my_dataset"):
+            with pytest.raises(IsADirectoryError):
+                fs.pipe_file(root, b"x")
+        with pytest.raises(FileNotFoundError):
+            fs.pipe(
+                {
+                    "hf://buckets/username/my_bucket/ok.txt": b"ok",
+                    "hf://datasets/username/missing/bad.txt": b"bad",
+                }
+            )
+    batch_mock.assert_not_called()
+    commit_mock.assert_not_called()
+
+
+def test_pipe_create_mode_and_overwrite_skips_checks():
+    fs = HfFileSystem(skip_instance_cache=True)
+    # Multi-target collision checked before any target uploads
+    with (
+        mock_repo_info(fs),
+        mock_bucket_info(fs),
+        patch.object(fs._api, "get_bucket_paths_info", return_value=[]) as bucket_info_mock,
+        patch.object(fs._api, "get_paths_info", return_value=[Mock(path="exists.txt")]) as repo_info_mock,
+        patch.object(fs._api, "batch_bucket_files") as batch_mock,
+        patch.object(fs._api, "create_commit") as commit_mock,
+    ):
+        with pytest.raises(FileExistsError):
+            fs.pipe(
+                {
+                    "hf://buckets/username/my_bucket/new.txt": b"b",
+                    "hf://datasets/username/my_dataset/exists.txt": b"r",
+                },
+                mode="create",
+            )
+    bucket_info_mock.assert_called_once_with("username/my_bucket", ["new.txt"])
+    repo_info_mock.assert_called_once_with("username/my_dataset", ["exists.txt"], revision="main", repo_type="dataset")
+    batch_mock.assert_not_called()
+    commit_mock.assert_not_called()
+
+    # >1000 repo paths chunk get_paths_info; default mode="overwrite" makes zero existence checks
+    with (
+        mock_repo_info(fs),
+        patch.object(fs._api, "get_paths_info", return_value=[]) as repo_info_mock,
+        patch.object(fs._api, "create_commit") as commit_mock,
+    ):
+        fs.pipe({f"hf://datasets/username/my_dataset/f_{i}.txt": b"x" for i in range(1005)}, mode="create")
+        assert repo_info_mock.call_count == 2
+        repo_info_mock.reset_mock()
+        fs.pipe_file("hf://datasets/username/my_dataset/ow.txt", b"x")
+        repo_info_mock.assert_not_called()
+        assert commit_mock.call_count == 2
+
+
+def test_pipe_in_transaction():
+    fs = HfFileSystem(skip_instance_cache=True)
+    uploaded = {}
+
+    def _batch_bucket_files(bucket_id, add=None, **kwargs):
+        for src, dst in add or []:
+            with open(src, "rb") as f:
+                uploaded[dst] = f.read()
+
+    with (
+        mock_repo_info(fs),
+        mock_bucket_info(fs),
+        patch.object(fs._api, "batch_bucket_files", side_effect=_batch_bucket_files) as batch_mock,
+        patch.object(fs._api, "create_commit") as commit_mock,
+    ):
+        # Repos reject transactions
+        with fs.transaction:
+            with pytest.raises(NotImplementedError):
+                fs.pipe_file("hf://datasets/username/my_dataset/a.txt", b"a")
+            with pytest.raises(NotImplementedError):
+                fs.pipe({"hf://datasets/username/my_dataset/a.txt": b"a"})
+        commit_mock.assert_not_called()
+
+        # Buckets defer until exit
+        with fs.transaction:
+            fs.pipe_file("hf://buckets/username/my_bucket/one.txt", b"1")
+            fs.pipe({"hf://buckets/username/my_bucket/two.txt": b"2"})
+            assert batch_mock.call_count == 0
+        assert uploaded == {"one.txt": b"1", "two.txt": b"2"}
+
+        # Buckets discard on error
+        uploaded.clear()
+        batch_mock.reset_mock()
+        with pytest.raises(RuntimeError):
+            with fs.transaction:
+                fs.pipe({"hf://buckets/username/my_bucket/three.txt": b"3"})
+                raise RuntimeError("boom")
+        batch_mock.assert_not_called()
+        assert uploaded == {}
 
 
 @pytest.mark.parametrize(
